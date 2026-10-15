@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""oc: dispatch work from Claude Code to opencode agents.
+
+  oc ask AGENT [-m MODEL] [-d DIR] [-f FILE]... [-s SESSION] [-t SECS] -- PROMPT
+  oc panel AGENT -m M1,M2,M3 -o OUTDIR [--blind] [--worktree-from REPO]
+           [-d DIR] [-f FILE]... [-t SECS] -- PROMPT
+
+PROMPT "-" reads the prompt from stdin. opencode itself always gets /dev/null
+on stdin: without that, `opencode run` waits for input after init and never
+returns.
+
+-d DIR is the folder the agent works in. Without it the agent gets a fresh
+empty folder, so it sees only the prompt and the -f attachments. Relative -f
+paths resolve against your current folder.
+
+ask:   prints the final answer on stdout and one status line (plus rejected
+       tool calls) on stderr. Exit code is opencode's, 124 on timeout, 1 when
+       the run ended without a complete answer. Incomplete answers start with
+       an "[oc] INCOMPLETE" line.
+panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
+       <label>.events.jsonl and summary.json. --blind labels the answers A, B,
+       C... and writes the mapping to key.json. --worktree-from REPO gives each
+       call its own detached worktree OUTDIR/wt-<label> (from REPO's HEAD),
+       maps -f files inside REPO into it, and writes OUTDIR/<label>.diff
+       against that base commit. Exit 0 only if every call completed.
+"""
+import argparse
+import json
+import os
+import signal
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ACTIVE = set()
+ACTIVE_LOCK = threading.Lock()
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600, title=None):
+    cwd = str(Path(cwd).resolve()) if cwd else tempfile.mkdtemp(prefix="oc-empty-")
+    # opencode v2 dropped --dir, and its shared background service ignores the client's folder (an agent
+    # given -d listed the service's folder instead). --standalone runs a private server in cwd= (below), so -d
+    # and builder worktrees are honoured. --archived keeps scripted sessions out of session lists.
+    cmd = ["opencode", "run", "--standalone", "--format", "json", "--archived", "--agent", agent]
+    if model:
+        cmd += ["-m", model]
+    if session:
+        cmd += ["--session", session]
+    if title:
+        cmd += ["--title", title]
+    for f in files:
+        size = Path(f).stat().st_size
+        if size > 45_000:  # opencode cut a 61-81 KB attachment at ~51 KB and the run still reported complete
+            print(f"[oc] WARNING {f} is {size // 1000} KB; opencode truncates -f attachments near 51 KB. "
+                  "Split it, or pass -d DIR so the agent can read the whole file.", file=sys.stderr)
+        cmd += ["--file", str(Path(f).resolve())]
+    cmd += ["--", prompt]
+
+    res = {"agent": agent, "model": model or "(agent default)", "dir": cwd, "session": None,
+           "exit": None, "complete": False, "secs": 0.0, "tokens": 0, "cost": 0.0,
+           "last_reason": None, "text": "", "tool_errors": [], "stderr": "", "raw": ""}
+    start = time.time()
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env={**os.environ, "PWD": cwd}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, errors="replace",
+                                start_new_session=True)
+    except OSError as e:
+        res.update(exit=127, tool_errors=[f"launch failed: {e}"])
+        return res
+    with ACTIVE_LOCK:
+        ACTIVE.add(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", "pipes still held open after kill; output lost"
+        code = 124
+    finally:
+        with ACTIVE_LOCK:
+            ACTIVE.discard(proc)
+
+    res.update(exit=code, secs=round(time.time() - start, 1), stderr=err.strip()[-800:], raw=out)
+    steps, had_error = [], False
+    for line in out.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        res["session"] = res["session"] or ev.get("sessionID")
+        part = ev.get("part") or {}
+        kind = ev.get("type")
+        if kind == "step_start":
+            steps.append([])
+            res["last_reason"] = None
+        elif kind == "text":
+            if not steps:
+                steps.append([])
+            steps[-1].append(part.get("text", ""))
+        elif kind == "tool_use" and (part.get("state") or {}).get("status") == "error":
+            res["tool_errors"].append(f"{part.get('tool')}: {part['state'].get('error', '')}"[:300])
+        elif kind == "step_finish":
+            res["last_reason"] = part.get("reason")
+            tk = part.get("tokens") or {}  # v1 had "total"; v2 reports input/output/reasoning only
+            res["tokens"] += tk.get("total") or sum(tk.get(k) or 0 for k in ("input", "output", "reasoning"))
+            res["cost"] += part.get("cost") or 0
+        elif kind == "error":
+            had_error = True
+            res["tool_errors"].append(f"error event: {json.dumps(ev)[:300]}")
+    for texts in reversed(steps):
+        if any(t.strip() for t in texts):
+            res["text"] = "".join(texts).strip()
+            break
+    # opencode exits 0 even when a run is cut short (an unanswered "ask", a step cap, an
+    # error event). Only a final step that stopped normally counts as an answer.
+    res["complete"] = (code == 0 and not had_error and res["last_reason"] == "stop"
+                       and bool(res["text"]))
+    if not res["complete"] and code == 0:
+        res["exit"] = 1
+    return res
+
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+             ".ruff_cache"}
+
+
+def snapshot(d, limit=50000):
+    """Fingerprint a folder (path -> mtime, size) so oc can flag files a run changed."""
+    if not d:
+        return None
+    root, seen = Path(d).resolve(), {}
+    for top, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+        for f in files:
+            if f.endswith(".pyc") or f == ".DS_Store":
+                continue
+            p = Path(top) / f
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            seen[str(p.relative_to(root))] = (st.st_mtime_ns, st.st_size)
+            if len(seen) >= limit:
+                return seen
+    return seen
+
+
+def changed_files(before, after):
+    if before is None or after is None:
+        return []
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+
+
+def warn_changed(changed, d, stream):
+    if changed:
+        shown = ", ".join(changed[:10]) + (" ..." if len(changed) > 10 else "")
+        print(f"[oc]   WARNING: {len(changed)} file(s) changed in {d} during the run: {shown}",
+              file=stream)
+
+
+def incomplete_banner(r):
+    return (f"[oc] INCOMPLETE: exit {r['exit']}, last step reason {r['last_reason']}. "
+            f"Any text below is partial; don't treat it as the answer.")
+
+
+def status_line(label, r):
+    return (f"[oc] {label} {r['agent']} {r['model']} {r['session']} {r['secs']}s "
+            f"{r['tokens']} tok ${r['cost']:.4f} exit={r['exit']}"
+            f"{'' if r['complete'] else ' INCOMPLETE'}")
+
+
+def print_problems(r, stream):
+    for e in r["tool_errors"]:
+        print(f"[oc]   rejected/failed: {e}", file=stream)
+    if r["exit"] and r["stderr"]:
+        print(f"[oc]   stderr: {r['stderr']}", file=stream)
+
+
+def read_prompt(p):
+    return sys.stdin.read() if p == "-" else p
+
+
+def cmd_ask(a):
+    before = snapshot(a.dir)
+    r = run_one(a.agent, a.model, read_prompt(a.prompt), a.file, a.dir, a.session, a.timeout)
+    changed = changed_files(before, snapshot(a.dir))
+    if not r["complete"]:
+        print(incomplete_banner(r))
+    print(r["text"])
+    print(status_line("ask", r), file=sys.stderr)
+    print_problems(r, sys.stderr)
+    warn_changed(changed, a.dir, sys.stderr)
+    return r["exit"]
+
+
+def git(*args, **kw):
+    return subprocess.run(["git", *args], capture_output=True, text=True, errors="replace", **kw)
+
+
+def make_labels(models, blind):
+    if blind:
+        if len(models) > 26:
+            sys.exit("[oc] --blind supports at most 26 models")
+        return list(string.ascii_uppercase[:len(models)])
+    labels, seen = [], {}
+    for m in models:
+        base = m.replace("/", "_")
+        seen[base] = seen.get(base, 0) + 1
+        labels.append(base if seen[base] == 1 else f"{base}-{seen[base]}")
+    return labels
+
+
+def cmd_panel(a):
+    models = [m.strip() for m in a.models.split(",") if m.strip()]
+    if not models:
+        sys.exit("[oc] -m needs at least one model")
+    labels = make_labels(models, a.blind)
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    prompt = read_prompt(a.prompt)
+    files = [Path(f).resolve() for f in a.file]
+
+    dirs = {l: a.dir for l in labels}
+    label_files = {l: files for l in labels}
+    base = None
+    if a.worktree_from:
+        if a.dir:
+            sys.exit("[oc] use either -d or --worktree-from, not both")
+        top = git("-C", a.worktree_from, "rev-parse", "--show-toplevel")
+        head = git("-C", a.worktree_from, "rev-parse", "HEAD")
+        if top.returncode or head.returncode:
+            sys.exit(f"[oc] not a git repo with a commit: {a.worktree_from}")
+        repo, base = Path(top.stdout.strip()), head.stdout.strip()
+        created = []
+        for l in labels:
+            wt = out / f"wt-{l}"
+            if wt.exists():
+                for c in created:
+                    git("-C", str(repo), "worktree", "remove", "--force", str(c))
+                sys.exit(f"[oc] {wt} already exists; use a fresh -o folder or remove it "
+                         f"(git -C {repo} worktree remove --force {wt})")
+            r = git("-C", str(repo), "worktree", "add", "--detach", str(wt), base)
+            if r.returncode:
+                for c in created:
+                    git("-C", str(repo), "worktree", "remove", "--force", str(c))
+                sys.exit(f"[oc] worktree add failed for {l}: {r.stderr.strip()}")
+            created.append(wt)
+            dirs[l] = str(wt)
+            label_files[l] = [wt / f.relative_to(repo) if f.is_relative_to(repo) else f
+                              for f in files]
+
+    def job(pair):
+        label, model = pair
+        try:
+            return label, run_one(a.agent, model, prompt, label_files[label], dirs[label],
+                                  None, a.timeout, title=f"panel {a.agent} {label}")
+        except Exception as e:  # keep every other panel member's result
+            return label, {"agent": a.agent, "model": model, "dir": dirs[label], "session": None,
+                           "exit": 1, "complete": False, "secs": 0.0, "tokens": 0, "cost": 0.0,
+                           "last_reason": None, "text": "", "raw": "", "stderr": "",
+                           "tool_errors": [f"oc internal error: {e!r}"]}
+
+    before = None if a.worktree_from else snapshot(a.dir)
+    with ThreadPoolExecutor(max_workers=len(models)) as pool:
+        results = dict(pool.map(job, zip(labels, models)))
+    changed = [] if a.worktree_from else changed_files(before, snapshot(a.dir))
+
+    summary = []
+    for label in labels:
+        r = results[label]
+        body = r["text"] if r["complete"] else f"{incomplete_banner(r)}\n\n{r['text']}"
+        (out / f"{label}.md").write_text(body + "\n")
+        (out / f"{label}.events.jsonl").write_text(r["raw"])
+        row = {k: v for k, v in r.items() if k not in ("text", "raw")}
+        row.update(label=label, file=f"{label}.md")
+        if a.worktree_from:
+            git("-C", dirs[label], "add", "-A", "--", ".", *(f":(exclude)**/{p}" for p in
+                (".DS_Store", "*.pyc", "__pycache__/**", "node_modules/**", ".venv/**")))
+            d = git("-C", dirs[label], "diff", "--cached", "--binary", base)
+            (out / f"{label}.diff").write_text(d.stdout)
+            row.update(worktree=dirs[label], base=base, diff=f"{label}.diff")
+            if d.returncode:
+                row["diff_error"] = d.stderr.strip()[:300]
+                r["exit"] = r["exit"] or 1
+        summary.append(row)
+        print(status_line(label, r))
+        print_problems(r, sys.stdout)
+        if row.get("diff_error"):
+            print(f"[oc]   diff failed: {row['diff_error']}")
+    warn_changed(changed, a.dir, sys.stdout)
+    for row in summary:
+        if changed:
+            row["dir_changed_files"] = changed  # shared -d: can't tell which member did it
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if a.blind:
+        (out / "key.json").write_text(json.dumps(dict(zip(labels, models)), indent=2) + "\n")
+    print(f"[oc] wrote {out}/")
+    return 0 if all(results[l]["complete"] and not results[l]["exit"] for l in labels) else 1
+
+
+def on_term(*_):
+    raise KeyboardInterrupt
+
+
+def main():
+    p = argparse.ArgumentParser(prog="oc", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("agent")
+    common.add_argument("-d", "--dir")
+    common.add_argument("-f", "--file", action="append", default=[])
+    common.add_argument("-t", "--timeout", type=int, default=600)
+    common.add_argument("prompt")
+
+    ask = sub.add_parser("ask", parents=[common])
+    ask.add_argument("-m", "--model")
+    ask.add_argument("-s", "--session")
+    ask.set_defaults(fn=cmd_ask)
+
+    panel = sub.add_parser("panel", parents=[common])
+    panel.add_argument("-m", "--models", required=True, help="comma-separated provider/model list")
+    panel.add_argument("-o", "--out", required=True)
+    panel.add_argument("--blind", action="store_true")
+    panel.add_argument("--worktree-from")
+    panel.set_defaults(fn=cmd_panel)
+
+    a = p.parse_args()
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        sys.exit(a.fn(a))
+    except KeyboardInterrupt:
+        with ACTIVE_LOCK:
+            for proc in list(ACTIVE):
+                kill_group(proc)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
