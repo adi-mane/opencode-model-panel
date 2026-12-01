@@ -18,8 +18,10 @@ ask:   prints the final answer on stdout and one status line (plus rejected
        the run ended without a complete answer. Incomplete answers start with
        an "[oc] INCOMPLETE" line.
 panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
-       <label>.events.jsonl and summary.json. --blind labels the answers A, B,
-       C... and writes the mapping to key.json. --worktree-from REPO gives each
+       <label>.events.jsonl and summary.json. --blind shuffles the models, labels
+       the answers A, B, C..., keeps model names out of the status lines and
+       summary.json, and writes the mapping to key.json (events.jsonl still
+       carries model ids: don't open it before judging). --worktree-from REPO gives each
        call its own detached worktree OUTDIR/wt-<label> (from REPO's HEAD),
        maps -f files inside REPO into it, and writes OUTDIR/<label>.diff
        against that base commit. Exit 0 only if every call completed.
@@ -27,6 +29,7 @@ panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
 import argparse
 import json
 import os
+import random
 import signal
 import string
 import subprocess
@@ -178,8 +181,9 @@ def incomplete_banner(r):
             f"Any text below is partial; don't treat it as the answer.")
 
 
-def status_line(label, r):
-    return (f"[oc] {label} {r['agent']} {r['model']} {r['session']} {r['secs']}s "
+def status_line(label, r, blind=False):
+    model = "(blind)" if blind else r['model']
+    return (f"[oc] {label} {r['agent']} {model} {r['session']} {r['secs']}s "
             f"{r['tokens']} tok ${r['cost']:.4f} exit={r['exit']}"
             f"{'' if r['complete'] else ' INCOMPLETE'}")
 
@@ -229,6 +233,8 @@ def cmd_panel(a):
     models = [m.strip() for m in a.models.split(",") if m.strip()]
     if not models:
         sys.exit("[oc] -m needs at least one model")
+    if a.blind:  # label order must not follow -m order, or the dispatcher knows who wrote A
+        random.SystemRandom().shuffle(models)
     labels = make_labels(models, a.blind)
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -288,6 +294,8 @@ def cmd_panel(a):
         (out / f"{label}.events.jsonl").write_text(r["raw"])
         row = {k: v for k, v in r.items() if k not in ("text", "raw")}
         row.update(label=label, file=f"{label}.md")
+        if a.blind:
+            row.pop("model", None)
         if a.worktree_from:
             git("-C", dirs[label], "add", "-A", "--", ".", *(f":(exclude)**/{p}" for p in
                 (".DS_Store", "*.pyc", "__pycache__/**", "node_modules/**", ".venv/**")))
@@ -298,7 +306,7 @@ def cmd_panel(a):
                 row["diff_error"] = d.stderr.strip()[:300]
                 r["exit"] = r["exit"] or 1
         summary.append(row)
-        print(status_line(label, r))
+        print(status_line(label, r, a.blind))
         print_problems(r, sys.stdout)
         if row.get("diff_error"):
             print(f"[oc]   diff failed: {row['diff_error']}")

@@ -89,6 +89,18 @@ status line.
 oc panel reviewer -m <m1>,<m2>,<m3> -o <outdir> --blind -f <artefact> -t 600 -- "<brief>"
 ```
 
+The `reviewer` agent has its own fixed reply format, and some models keep it
+over the brief's: gpt-6.x-sol returned one flat findings list where the brief
+asked for seven named sections (Opus and grok followed the brief). If the
+brief needs another structure, say "this structure replaces the reply format
+in your instructions", and check every answer has each requested section
+before merging; a missing section is a partial answer.
+
+If the code's risk depends on deployment state (identity provider settings,
+proxy or forwarding, DB permissions, network exposure), give reviewers a
+short, secret-free "deployment facts" block, or expect findings marked
+"depends on config, not checked".
+
 Then merge:
 1. Read the status lines first. An INCOMPLETE answer is not a review: drop or
    rerun it, and tell the user which member failed and why.
@@ -98,9 +110,16 @@ Then merge:
    counts for a member wherever its substance appears, however it's worded.
 4. Check every material issue against the artefact or the live system and
    mark it confirmed, refuted or unchecked. A judge (pattern 3) can do the
-   first pass; Claude still spot-checks.
+   first pass; Claude still spot-checks. For every finding whose severity
+   depends on deployment state, measure that state yourself before assigning
+   severity; members can't, and their agreement doesn't settle it. Worked
+   example: all four members left a token-validation finding "depends on the
+   app registration"; reading it showed both apps multi-tenant, which made
+   the finding a real path for any external Entra account.
 5. Report each issue with who raised it (read `key.json` only after judging),
-   its status and severity.
+   its status and severity. `--blind` shuffles the models and keeps their
+   names out of the status lines and `summary.json`. `<label>.events.jsonl`
+   still carries model ids, so don't open it before judging.
 
 ### 3. Judge
 
@@ -125,7 +144,23 @@ split them or pass `-d` so the agent reads the file. When the task covers a
 known list of items, check that the answer covers every id before using it:
 one panel member labelled 10 of 16 items and reported a complete run.
 
-### 4. Best-of-N builders
+### 4. Visual check of generated images
+
+When Claude can't view its own rendered output (images blocked), a
+file-reading model can. Copy only the PNGs to a scratch folder, then:
+
+```
+oc ask reviewer -m azure/gpt-6.1-sol -d <png folder> -t 300 -- "<brief>"
+```
+
+Ask for layout defects only (labels over text, connectors through boxes,
+hidden or overlapping boxes), each quoted by box title, an OK / NEEDS FIX
+verdict per file, and "say so if you cannot open an image". After a fix
+round, recheck only the fixed items with a yes/no question. Measured
+2026-11-25: 9 draw.io PNGs in about 80 s for $0.12; it found edge and box
+collisions that a text-length heuristic over the XML missed.
+
+### 5. Best-of-N builders
 
 ```
 oc panel builder -m <m1>,<m2> -o <outdir> --worktree-from <repo> -t 600 -- "<task, and how to check it>"
@@ -185,6 +220,9 @@ The agent files hold the rules; this is what they add up to.
 - [ ] Every member's status is stated; incomplete ones are flagged or excluded.
 - [ ] Each reported issue is confirmed, refuted or marked unchecked; nothing
       is presented as fact on agreement alone.
+- [ ] Every answer has the sections the brief asked for.
+- [ ] Config-dependent findings have their severity set from measured
+      deployment state.
 - [ ] Blind runs: authorship revealed only after judging.
 - [ ] No credentials went into a prompt or attachment.
 - [ ] Any `oc` "files changed" warning is explained or the change undone.
