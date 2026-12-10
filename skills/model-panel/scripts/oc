@@ -368,7 +368,7 @@ def cmd_panel(a):
             for k in BLIND_FIELDS:
                 row.pop(k, None)
         if a.worktree_from:
-            git("-C", dirs[label], "add", "-A", "--", ".", *(f":(exclude)**/{p}" for p in
+            git("-C", dirs[label], "add", "-A", "--", ".", *(f":(glob,exclude)**/{p}" for p in
                 (".DS_Store", "*.pyc", "__pycache__/**", "node_modules/**", ".venv/**")))
             d = git("-C", dirs[label], "diff", "--cached", "--binary", base)
             (out / f"{label}.diff").write_text(d.stdout)
