@@ -4,35 +4,40 @@
   oc ask AGENT [-m MODEL] [-d DIR] [-f FILE]... [-s SESSION] [-t SECS] -- PROMPT
   oc panel AGENT -m M1,M2,M3 -o OUTDIR [--blind] [--worktree-from REPO]
            [-d DIR] [-f FILE]... [-t SECS] -- PROMPT
+  oc clean OUTDIR
 
 PROMPT "-" reads the prompt from stdin. opencode itself always gets /dev/null
 on stdin: without that, `opencode run` waits for input after init and never
 returns.
 
 -d DIR is the folder the agent works in. Without it the agent gets a fresh
-empty folder, so it sees only the prompt and the -f attachments. Relative -f
-paths resolve against your current folder.
+empty folder, removed after the run, so it sees only the prompt and the -f
+attachments. Relative -f paths resolve against your current folder.
 
 ask:   prints the final answer on stdout and one status line (plus rejected
-       tool calls) on stderr. Exit code is opencode's, 124 on timeout, 1 when
-       the run ended without a complete answer. Incomplete answers start with
-       an "[oc] INCOMPLETE" line.
+       tool calls) on stderr. Exit code is opencode's (128+N when signal N
+       killed it), 124 on timeout, 1 when the run ended without a complete
+       answer. Incomplete answers start with an "[oc] INCOMPLETE" line.
 panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
        <label>.events.jsonl and summary.json. --blind shuffles the models, labels
        the answers A, B, C..., keeps model names, cost, tokens and time out of
        the status lines and summary.json, redacts model and provider ids from
        errors and stderr, and writes them to key.json (events.jsonl still
-       carries model ids: don't open it before judging). --worktree-from REPO gives each
-       call its own detached worktree OUTDIR/wt-<label> (from REPO's HEAD),
-       maps committed -f files inside REPO into it (a -f file with uncommitted
-       changes is refused; an untracked one is attached as it is), and writes
-       OUTDIR/<label>.diff against that base commit. Exit 0 only if every call completed.
+       carries model ids: don't open it before judging).
+       --worktree-from REPO gives each call its own detached worktree
+       OUTDIR/wt-<label> (from REPO's HEAD), maps committed -f files inside
+       REPO into it (a -f file with uncommitted changes is refused; an
+       untracked one is attached as it is), and writes OUTDIR/<label>.diff
+       against that base commit. Exit 0 only if every call completed.
+clean: removes the panel's worktrees (OUTDIR/wt-*) from the repo they came
+       from, then prunes its worktree list.
 """
 import argparse
 import json
 import os
 import random
 import re
+import shutil
 import signal
 import string
 import subprocess
@@ -61,7 +66,16 @@ def kill_active():
 
 
 def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600, title=None):
-    cwd = str(Path(cwd).resolve()) if cwd else tempfile.mkdtemp(prefix="oc-empty-")
+    if cwd:
+        return _run_one(agent, model, prompt, files, str(Path(cwd).resolve()), session, timeout, title)
+    empty = tempfile.mkdtemp(prefix="oc-empty-")
+    try:
+        return _run_one(agent, model, prompt, files, empty, session, timeout, title)
+    finally:
+        shutil.rmtree(empty, ignore_errors=True)
+
+
+def _run_one(agent, model, prompt, files, cwd, session, timeout, title):
     # opencode v2 dropped --dir, and its shared background service ignores the client's folder (an agent
     # given -d listed the service's folder instead). --standalone runs a private server in cwd= (below), so -d
     # and builder worktrees are honoured. --archived keeps scripted sessions out of session lists.
@@ -96,6 +110,8 @@ def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600,
     try:
         out, err = proc.communicate(timeout=timeout)
         code = proc.returncode
+        if code < 0:  # killed by a signal: report it as a shell would
+            code = 128 - code
     except subprocess.TimeoutExpired:
         kill_group(proc)
         try:
@@ -407,6 +423,33 @@ def cmd_panel(a):
     return 0 if all(results[l]["complete"] and not results[l]["exit"] for l in labels) else 1
 
 
+def cmd_clean(a):
+    """Removes a panel's worktrees from the repo they came from."""
+    out = Path(a.out).resolve()
+    wts = sorted(p for p in out.glob("wt-*") if (p / ".git").is_file())
+    if not wts:
+        print(f"[oc] no panel worktrees in {out}")
+        return 0
+    failed, repos = 0, set()
+    for wt in wts:
+        common = git("-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common.returncode:
+            print(f"[oc] {wt}: not a worktree git knows ({common.stderr.strip()}); left alone")
+            failed = 1
+            continue
+        gitdir = common.stdout.strip()
+        r = git("--git-dir", gitdir, "worktree", "remove", "--force", str(wt))
+        if r.returncode:
+            print(f"[oc] {wt}: {r.stderr.strip()}")
+            failed = 1
+        else:
+            print(f"[oc] removed {wt}")
+        repos.add(gitdir)
+    for gitdir in repos:
+        git("--git-dir", gitdir, "worktree", "prune")
+    return failed
+
+
 def on_term(*_):
     raise KeyboardInterrupt
 
@@ -433,6 +476,10 @@ def main():
     panel.add_argument("--blind", action="store_true")
     panel.add_argument("--worktree-from")
     panel.set_defaults(fn=cmd_panel)
+
+    clean = sub.add_parser("clean", help="remove a panel's worktrees: oc clean OUTDIR")
+    clean.add_argument("out")
+    clean.set_defaults(fn=cmd_clean)
 
     a = p.parse_args()
     signal.signal(signal.SIGTERM, on_term)

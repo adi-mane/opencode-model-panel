@@ -179,7 +179,7 @@ first. Compare the diffs (or judge them), then:
 
 ```
 git -C <repo> apply --check <outdir>/<label>.diff && git -C <repo> apply <outdir>/<label>.diff
-git -C <repo> worktree remove --force <outdir>/wt-<label>     # for every label
+oc clean <outdir>     # removes every wt-<label> worktree from the repo
 ```
 
 Read the diff before applying it. Builders run code (see Permissions), so
@@ -240,6 +240,6 @@ The agent files hold the rules; this is what they add up to.
 - [ ] Blind runs: authorship revealed only after judging.
 - [ ] No credentials went into a prompt or attachment.
 - [ ] Any `oc` "files changed" warning is explained or the change undone.
-- [ ] Builder runs: chosen diff applied or handed over, and `git worktree
-      list` shows no leftover panel worktrees.
+- [ ] Builder runs: chosen diff applied or handed over, `oc clean <outdir>`
+      run, and `git worktree list` shows no leftover panel worktrees.
 - [ ] Notable cost or time mentioned.

@@ -11,7 +11,7 @@ before telling you.
 | Path | What it is |
 |---|---|
 | `skills/model-panel/SKILL.md` | The Claude Code skill: when to dispatch, routing, the four patterns, how to merge and verify a panel. |
-| `skills/model-panel/scripts/oc` | `oc`, the dispatcher (Python 3, no dependencies). `oc ask` runs one agent; `oc panel` runs several models and writes each answer to a file. |
+| `skills/model-panel/scripts/oc` | `oc`, the dispatcher (Python 3, no dependencies). `oc ask` runs one agent; `oc panel` runs several models and writes each answer to a file; `oc clean` removes a builder panel's worktrees. |
 | `agents/` | Four opencode agents: `digger` (traces code, cites `file:line`), `reviewer` (fixed findings format), `judge` (ranks blind candidates), `builder` (edits inside its own worktree). |
 
 ```
@@ -64,6 +64,15 @@ CLIs, anything naming `.ssh/` or `auth.json`, git commands that rewrite the
 repo's shared config, refs or hooks), and web fetch is off. It's a
 guard against accidents, not a sandbox: `python3` can still do anything you
 can. Don't point an agent at a folder holding credentials.
+
+## Tests
+
+```
+python3 -m pytest tests
+```
+
+The tests run `oc` against a fake `opencode` (`tests/bin/opencode`), so they
+need no provider or network.
 
 ## Licence
 
