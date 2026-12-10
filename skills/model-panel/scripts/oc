@@ -51,6 +51,12 @@ def kill_group(proc):
         pass
 
 
+def kill_active():
+    with ACTIVE_LOCK:
+        for proc in list(ACTIVE):
+            kill_group(proc)
+
+
 def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600, title=None):
     cwd = str(Path(cwd).resolve()) if cwd else tempfile.mkdtemp(prefix="oc-empty-")
     # opencode v2 dropped --dir, and its shared background service ignores the client's folder (an agent
@@ -94,6 +100,9 @@ def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600,
         except subprocess.TimeoutExpired:
             out, err = "", "pipes still held open after kill; output lost"
         code = 124
+    except BaseException:  # interrupted (oc ask runs this on the main thread)
+        kill_group(proc)
+        raise
     finally:
         with ACTIVE_LOCK:
             ACTIVE.discard(proc)
@@ -282,8 +291,16 @@ def cmd_panel(a):
                            "tool_errors": [f"oc internal error: {e!r}"]}
 
     before = None if a.worktree_from else snapshot(a.dir)
-    with ThreadPoolExecutor(max_workers=len(models)) as pool:
+    # Not `with`: its exit joins the workers, which wait on opencode for up to -t
+    # seconds, so an interrupt would only take effect once every member finished.
+    pool = ThreadPoolExecutor(max_workers=len(models))
+    try:
         results = dict(pool.map(job, zip(labels, models)))
+    except BaseException:
+        kill_active()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
     changed = [] if a.worktree_from else changed_files(before, snapshot(a.dir))
 
     summary = []
@@ -350,12 +367,11 @@ def main():
 
     a = p.parse_args()
     signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
     try:
         sys.exit(a.fn(a))
     except KeyboardInterrupt:
-        with ACTIVE_LOCK:
-            for proc in list(ACTIVE):
-                kill_group(proc)
+        kill_active()
         sys.exit(130)
 
 
