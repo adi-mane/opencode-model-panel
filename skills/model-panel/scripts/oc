@@ -19,8 +19,9 @@ ask:   prints the final answer on stdout and one status line (plus rejected
        an "[oc] INCOMPLETE" line.
 panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
        <label>.events.jsonl and summary.json. --blind shuffles the models, labels
-       the answers A, B, C..., keeps model names out of the status lines and
-       summary.json, and writes the mapping to key.json (events.jsonl still
+       the answers A, B, C..., keeps model names, cost, tokens and time out of
+       the status lines and summary.json, redacts model and provider ids from
+       errors and stderr, and writes them to key.json (events.jsonl still
        carries model ids: don't open it before judging). --worktree-from REPO gives each
        call its own detached worktree OUTDIR/wt-<label> (from REPO's HEAD),
        maps -f files inside REPO into it, and writes OUTDIR/<label>.diff
@@ -30,6 +31,7 @@ import argparse
 import json
 import os
 import random
+import re
 import signal
 import string
 import subprocess
@@ -190,11 +192,32 @@ def incomplete_banner(r):
             f"Any text below is partial; don't treat it as the answer.")
 
 
+# Fields that tell blind panel members apart (some providers always report $0),
+# kept in key.json instead of the status lines and summary.json.
+BLIND_FIELDS = ("model", "secs", "tokens", "cost")
+
+
 def status_line(label, r, blind=False):
-    model = "(blind)" if blind else r['model']
-    return (f"[oc] {label} {r['agent']} {model} {r['session']} {r['secs']}s "
-            f"{r['tokens']} tok ${r['cost']:.4f} exit={r['exit']}"
+    if blind:
+        middle = f"(blind) {r['session']}"
+    else:
+        middle = f"{r['model']} {r['session']} {r['secs']}s {r['tokens']} tok ${r['cost']:.4f}"
+    return (f"[oc] {label} {r['agent']} {middle} exit={r['exit']}"
             f"{'' if r['complete'] else ' INCOMPLETE'}")
+
+
+def redactor(models):
+    """Replaces every model id, its provider and model halves, and any providerID
+    or modelID value with [redacted]."""
+    ids = set()
+    for m in models:
+        ids.add(m)
+        ids.update(m.split("/", 1))
+    ids = sorted((i for i in ids if i), key=len, reverse=True)
+    pat = re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, ids)) + r")(?![\w-])", re.I)
+    # Error events name the model in fields too, e.g. "providerID": "azure".
+    field = re.compile(r'("(?:provider|model)_?id"\s*:\s*)"[^"]*"', re.I)
+    return lambda s: pat.sub("[redacted]", field.sub(r'\1"[redacted]"', s))
 
 
 def print_problems(r, stream):
@@ -303,6 +326,12 @@ def cmd_panel(a):
     pool.shutdown()
     changed = [] if a.worktree_from else changed_files(before, snapshot(a.dir))
 
+    if a.blind:  # provider errors and stderr name the model
+        hide = redactor(models)
+        for r in results.values():
+            r["tool_errors"] = [hide(e) for e in r["tool_errors"]]
+            r["stderr"] = hide(r["stderr"])
+
     summary = []
     for label in labels:
         r = results[label]
@@ -312,7 +341,8 @@ def cmd_panel(a):
         row = {k: v for k, v in r.items() if k not in ("text", "raw")}
         row.update(label=label, file=f"{label}.md")
         if a.blind:
-            row.pop("model", None)
+            for k in BLIND_FIELDS:
+                row.pop(k, None)
         if a.worktree_from:
             git("-C", dirs[label], "add", "-A", "--", ".", *(f":(exclude)**/{p}" for p in
                 (".DS_Store", "*.pyc", "__pycache__/**", "node_modules/**", ".venv/**")))
@@ -333,7 +363,8 @@ def cmd_panel(a):
             row["dir_changed_files"] = changed  # shared -d: can't tell which member did it
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if a.blind:
-        (out / "key.json").write_text(json.dumps(dict(zip(labels, models)), indent=2) + "\n")
+        key = {l: {k: results[l][k] for k in BLIND_FIELDS} for l in labels}
+        (out / "key.json").write_text(json.dumps(key, indent=2) + "\n")
     print(f"[oc] wrote {out}/")
     return 0 if all(results[l]["complete"] and not results[l]["exit"] for l in labels) else 1
 

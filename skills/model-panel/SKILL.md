@@ -117,9 +117,11 @@ Then merge:
    app registration"; reading it showed both apps multi-tenant, which made
    the finding a real path for any external Entra account.
 5. Report each issue with who raised it (read `key.json` only after judging),
-   its status and severity. `--blind` shuffles the models and keeps their
-   names out of the status lines and `summary.json`. `<label>.events.jsonl`
-   still carries model ids, so don't open it before judging.
+   its status and severity. `--blind` shuffles the models, keeps their
+   names, cost, tokens and time out of the status lines and `summary.json`
+   (they're in `key.json`), and redacts model and provider ids from errors
+   and stderr. `<label>.events.jsonl` still carries model ids, so don't open
+   it before judging.
 
 ### 3. Judge
 
