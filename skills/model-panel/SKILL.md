@@ -170,7 +170,9 @@ oc panel builder -m <m1>,<m2> -o <outdir> --worktree-from <repo> -t 600 -- "<tas
 
 Each builder works in its own detached worktree `<outdir>/wt-<label>` from the
 repo's HEAD, and `oc` writes `<label>.diff` against that base, with build
-artefacts left out. Compare the diffs (or judge them), then:
+artefacts left out. Worktrees hold only committed files, so `oc` refuses a
+`-f` file inside the repo that has uncommitted changes; commit or stash it
+first. Compare the diffs (or judge them), then:
 
 ```
 git -C <repo> apply --check <outdir>/<label>.diff && git -C <repo> apply <outdir>/<label>.diff

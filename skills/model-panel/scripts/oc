@@ -24,8 +24,9 @@ panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
        errors and stderr, and writes them to key.json (events.jsonl still
        carries model ids: don't open it before judging). --worktree-from REPO gives each
        call its own detached worktree OUTDIR/wt-<label> (from REPO's HEAD),
-       maps -f files inside REPO into it, and writes OUTDIR/<label>.diff
-       against that base commit. Exit 0 only if every call completed.
+       maps committed -f files inside REPO into it (a -f file with uncommitted
+       changes is refused; an untracked one is attached as it is), and writes
+       OUTDIR/<label>.diff against that base commit. Exit 0 only if every call completed.
 """
 import argparse
 import json
@@ -231,7 +232,14 @@ def read_prompt(p):
     return sys.stdin.read() if p == "-" else p
 
 
+def check_files(files):
+    for f in files:
+        if not Path(f).is_file():
+            sys.exit(f"[oc] -f {f}: not a file (relative paths resolve against {os.getcwd()})")
+
+
 def cmd_ask(a):
+    check_files(a.file)
     before = snapshot(a.dir)
     r = run_one(a.agent, a.model, read_prompt(a.prompt), a.file, a.dir, a.session, a.timeout)
     changed = changed_files(before, snapshot(a.dir))
@@ -270,6 +278,7 @@ def cmd_panel(a):
     labels = make_labels(models, a.blind)
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    check_files(a.file)
     prompt = read_prompt(a.prompt)
     files = [Path(f).resolve() for f in a.file]
 
@@ -283,7 +292,23 @@ def cmd_panel(a):
         head = git("-C", a.worktree_from, "rev-parse", "HEAD")
         if top.returncode or head.returncode:
             sys.exit(f"[oc] not a git repo with a commit: {a.worktree_from}")
-        repo, base = Path(top.stdout.strip()), head.stdout.strip()
+        repo, base = Path(top.stdout.strip()).resolve(), head.stdout.strip()
+        # A worktree holds HEAD's copy of each file. A -f file with uncommitted
+        # changes would reach the builders as the old version, so refuse it; an
+        # untracked or ignored one isn't in the worktree, so attach it as it is.
+        in_wt = set()
+        for f in files:
+            if not f.is_relative_to(repo):
+                continue
+            st = git("-C", str(repo), "status", "--porcelain", "--ignored", "--", str(f)).stdout
+            if st.startswith(("??", "!!")):
+                print(f"[oc] -f {f.relative_to(repo)} isn't committed, so builders get it as an "
+                      "attachment only; it isn't in their worktrees")
+            elif st.strip():
+                sys.exit(f"[oc] -f {f.relative_to(repo)} has uncommitted changes, and the worktrees "
+                         "start from HEAD. Commit or stash it, or attach a copy from outside the repo.")
+            else:
+                in_wt.add(f)
         created = []
         for l in labels:
             wt = out / f"wt-{l}"
@@ -299,8 +324,7 @@ def cmd_panel(a):
                 sys.exit(f"[oc] worktree add failed for {l}: {r.stderr.strip()}")
             created.append(wt)
             dirs[l] = str(wt)
-            label_files[l] = [wt / f.relative_to(repo) if f.is_relative_to(repo) else f
-                              for f in files]
+            label_files[l] = [wt / f.relative_to(repo) if f in in_wt else f for f in files]
 
     def job(pair):
         label, model = pair
