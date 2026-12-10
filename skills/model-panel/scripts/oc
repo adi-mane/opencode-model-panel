@@ -238,8 +238,22 @@ def check_files(files):
             sys.exit(f"[oc] -f {f}: not a file (relative paths resolve against {os.getcwd()})")
 
 
+def blind_leaks(d):
+    """Panel files in d that name the models: a judge given d isn't blind."""
+    if not d or not Path(d).is_dir():
+        return []
+    root = Path(d)
+    found = [n for n in ("key.json", "summary.json") if (root / n).exists()]
+    return found + sorted(p.name for p in root.glob("*.events.jsonl"))
+
+
 def cmd_ask(a):
     check_files(a.file)
+    leaks = blind_leaks(a.dir)
+    if leaks:
+        print(f"[oc] WARNING {a.dir} holds {', '.join(leaks[:4])}{' ...' if len(leaks) > 4 else ''}, "
+              "which name the panel's models. To judge blind, copy only the answers and "
+              "the artefact into a fresh folder.", file=sys.stderr)
     before = snapshot(a.dir)
     r = run_one(a.agent, a.model, read_prompt(a.prompt), a.file, a.dir, a.session, a.timeout)
     changed = changed_files(before, snapshot(a.dir))

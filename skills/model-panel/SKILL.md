@@ -125,7 +125,10 @@ Then merge:
 
 ### 3. Judge
 
-Put the candidates (`A.md`, `B.md`, ...) and the artefact in one folder, then:
+Copy only the candidates (`A.md`, `B.md`, ...) and the artefact into a
+fresh folder. Not the panel's `-o` folder: its `key.json`, `summary.json` and
+`*.events.jsonl` name the models, and the judge can read anything in its
+folder (`oc ask` warns when `-d` holds them). Then:
 
 ```
 oc ask judge -d <that folder> -t 400 -- "<what the candidates answer, plus a rubric>"
