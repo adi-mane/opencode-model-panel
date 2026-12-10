@@ -117,13 +117,18 @@ Then merge:
    app registration"; reading it showed both apps multi-tenant, which made
    the finding a real path for any external Entra account.
 5. Report each issue with who raised it (read `key.json` only after judging),
-   its status and severity. `--blind` shuffles the models and keeps their
-   names out of the status lines and `summary.json`. `<label>.events.jsonl`
-   still carries model ids, so don't open it before judging.
+   its status and severity. `--blind` shuffles the models, keeps their
+   names, cost, tokens and time out of the status lines and `summary.json`
+   (they're in `key.json`), and redacts model and provider ids from errors
+   and stderr. `<label>.events.jsonl` still carries model ids, so don't open
+   it before judging.
 
 ### 3. Judge
 
-Put the candidates (`A.md`, `B.md`, ...) and the artefact in one folder, then:
+Copy only the candidates (`A.md`, `B.md`, ...) and the artefact into a
+fresh folder. Not the panel's `-o` folder: its `key.json`, `summary.json` and
+`*.events.jsonl` name the models, and the judge can read anything in its
+folder (`oc ask` warns when `-d` holds them). Then:
 
 ```
 oc ask judge -d <that folder> -t 400 -- "<what the candidates answer, plus a rubric>"
@@ -168,11 +173,13 @@ oc panel builder -m <m1>,<m2> -o <outdir> --worktree-from <repo> -t 600 -- "<tas
 
 Each builder works in its own detached worktree `<outdir>/wt-<label>` from the
 repo's HEAD, and `oc` writes `<label>.diff` against that base, with build
-artefacts left out. Compare the diffs (or judge them), then:
+artefacts left out. Worktrees hold only committed files, so `oc` refuses a
+`-f` file inside the repo that has uncommitted changes; commit or stash it
+first. Compare the diffs (or judge them), then:
 
 ```
 git -C <repo> apply --check <outdir>/<label>.diff && git -C <repo> apply <outdir>/<label>.diff
-git -C <repo> worktree remove --force <outdir>/wt-<label>     # for every label
+oc clean <outdir>     # removes every wt-<label> worktree from the repo
 ```
 
 Read the diff before applying it. Builders run code (see Permissions), so
@@ -185,16 +192,23 @@ The agent files hold the rules; this is what they add up to.
 - **All four agents may run shell commands**, apart from a guard list against
   accidents that reach past the laptop or touch credentials: `git push`,
   `gh`, `az`, `databricks`, `sqlcmd`, `ssh`/`scp`/`rsync`, `curl`/`wget`/
-  `http`, `sudo`, `brew`, launchd/cron, `opencode`/`claude`, publishing, and
+  `http`, `sudo`, `brew`, launchd/cron, `opencode`/`claude`, publishing,
   any command naming `auth.json`, `.ssh/`, `.azure/` or `.databrickscfg`
-  (add your own private folders). The guard list is not a sandbox: `python3` or
+  (add your own private folders), git commands that rewrite shared state
+  (`git config`, `branch`/`tag` with arguments, `update-ref`, `worktree`,
+  `stash`, `gc`, `reset`, `clean`, creating branches), and any command naming
+  a `.git/` path. The guard list is not a sandbox: `python3` or
   `node` can still do anything the user can. It's duplicated in the four agent
   files; change them together.
 - **Readers** (digger, reviewer, judge) run tests and scripts to verify claims,
   which turns "suspected" into "verified". Their edit tool is denied and their
   prompt forbids changing project files; `oc`'s change warning catches slips.
 - **Builders** edit freely inside their worktree; their file tools can't
-  leave it.
+  leave it. A worktree shares the main repo's `.git` (config, hooks, refs,
+  stash), so the git rules above matter most for them. They match the
+  command's start only (`git -C <dir> config` gets through), and `python3`
+  can still write to `.git`: if that matters, point builders at a
+  `git clone --shared` copy instead of using `--worktree-from`.
 - **Web fetch is off for everyone**: untrusted web pages plus an open shell is
   the classic prompt-injection route.
 - **No `ask` rules**: in a non-interactive run an `ask` ends the run with no
@@ -226,6 +240,6 @@ The agent files hold the rules; this is what they add up to.
 - [ ] Blind runs: authorship revealed only after judging.
 - [ ] No credentials went into a prompt or attachment.
 - [ ] Any `oc` "files changed" warning is explained or the change undone.
-- [ ] Builder runs: chosen diff applied or handed over, and `git worktree
-      list` shows no leftover panel worktrees.
+- [ ] Builder runs: chosen diff applied or handed over, `oc clean <outdir>`
+      run, and `git worktree list` shows no leftover panel worktrees.
 - [ ] Notable cost or time mentioned.

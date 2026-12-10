@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Fake opencode for the tests. What it does depends on the model name
+# (the part after any provider/):
+#   slow*   sleeps 30 s, writing its pid to $OC_FAKE_PIDS first
+#   bad*    emits an error event naming the model, and says so on stderr
+#   cut*    stops for a step limit (reason "length")
+#   die*    kills itself with SIGKILL
+#   build*  edits a.txt and writes top-level and nested build artefacts
+#   else    answers "answer from <model> in <folder>"
+# Each --file is echoed to stderr as FILE:<path>:<first line>.
+model=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) model=$2; shift ;;
+    --file) echo "FILE:$2:$(head -n 1 "$2")" >&2 ;;
+  esac
+  shift
+done
+case "${model#*/}" in
+  slow*) [ -n "$OC_FAKE_PIDS" ] && echo $$ >> "$OC_FAKE_PIDS"; sleep 30 ;;
+  bad*)
+    echo "ProviderModelNotFoundError: $model not found" >&2
+    echo '{"type":"error","sessionID":"s1","error":{"name":"ProviderModelNotFoundError","data":{"providerID":"acme","modelID":"'"$model"'"}}}'
+    exit 0 ;;
+  cut*)
+    echo '{"type":"step_start","sessionID":"s1"}'
+    echo '{"type":"text","part":{"text":"half an answer"}}'
+    echo '{"type":"step_finish","part":{"reason":"length","tokens":{"input":10,"output":5},"cost":0.01}}'
+    exit 0 ;;
+  die*) kill -9 $$ ;;
+  build*)
+    echo changed >> a.txt
+    mkdir -p node_modules/x sub/node_modules __pycache__
+    touch .DS_Store node_modules/x/a.js sub/node_modules/b.js __pycache__/c.pyc m.pyc ;;
+esac
+echo '{"type":"step_start","sessionID":"s1"}'
+echo '{"type":"text","part":{"text":"answer from '"$model"' in '"$PWD"'"}}'
+echo '{"type":"step_finish","part":{"reason":"stop","tokens":{"input":10,"output":5},"cost":0.01}}'

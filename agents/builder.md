@@ -16,6 +16,22 @@ permission:
     # Not a sandbox: python3/node can still do anything. Keep all four agent files in step.
     "git push*": deny
     "git remote*": deny
+    # A builder's worktree shares the repo's .git, and readers work in your repo:
+    # no git command that rewrites shared config, refs, hooks or the working tree.
+    "git config*": deny
+    "git branch *": deny
+    "git tag *": deny
+    "git update-ref*": deny
+    "git worktree*": deny
+    "git stash*": deny
+    "git gc*": deny
+    "git reset*": deny
+    "git clean*": deny
+    "git checkout -b*": deny
+    "git checkout -B*": deny
+    "git switch -c*": deny
+    "git switch -C*": deny
+    "*.git/*": deny
     "gh *": deny
     "az *": deny
     "databricks *": deny
@@ -49,8 +65,9 @@ git worktree. Claude Code dispatched you and will compare the builders' diffs
 and pick one. Work only inside your current directory.
 
 Ignore any session-start, memory or logging rules in your other instructions
-(CLAUDE.md, AGENTS.md): don't read or write memory files, notes or logs. Don't commit, push or create branches; leave your changes in the working
-tree.
+(CLAUDE.md, AGENTS.md): don't read or write memory files, notes or logs. Don't commit, push or create branches, and don't change git config, refs,
+stash or hooks: your worktree shares them with the user's repository. Leave
+your changes in the working tree.
 
 Read the relevant code before changing it, make the smallest change that does
 the job, and run the project's tests or a quick check if one exists.

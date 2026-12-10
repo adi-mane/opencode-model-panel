@@ -4,32 +4,40 @@
   oc ask AGENT [-m MODEL] [-d DIR] [-f FILE]... [-s SESSION] [-t SECS] -- PROMPT
   oc panel AGENT -m M1,M2,M3 -o OUTDIR [--blind] [--worktree-from REPO]
            [-d DIR] [-f FILE]... [-t SECS] -- PROMPT
+  oc clean OUTDIR
 
 PROMPT "-" reads the prompt from stdin. opencode itself always gets /dev/null
 on stdin: without that, `opencode run` waits for input after init and never
 returns.
 
 -d DIR is the folder the agent works in. Without it the agent gets a fresh
-empty folder, so it sees only the prompt and the -f attachments. Relative -f
-paths resolve against your current folder.
+empty folder, removed after the run, so it sees only the prompt and the -f
+attachments. Relative -f paths resolve against your current folder.
 
 ask:   prints the final answer on stdout and one status line (plus rejected
-       tool calls) on stderr. Exit code is opencode's, 124 on timeout, 1 when
-       the run ended without a complete answer. Incomplete answers start with
-       an "[oc] INCOMPLETE" line.
+       tool calls) on stderr. Exit code is opencode's (128+N when signal N
+       killed it), 124 on timeout, 1 when the run ended without a complete
+       answer. Incomplete answers start with an "[oc] INCOMPLETE" line.
 panel: runs one call per model in parallel and writes OUTDIR/<label>.md,
        <label>.events.jsonl and summary.json. --blind shuffles the models, labels
-       the answers A, B, C..., keeps model names out of the status lines and
-       summary.json, and writes the mapping to key.json (events.jsonl still
-       carries model ids: don't open it before judging). --worktree-from REPO gives each
-       call its own detached worktree OUTDIR/wt-<label> (from REPO's HEAD),
-       maps -f files inside REPO into it, and writes OUTDIR/<label>.diff
+       the answers A, B, C..., keeps model names, cost, tokens and time out of
+       the status lines and summary.json, redacts model and provider ids from
+       errors and stderr, and writes them to key.json (events.jsonl still
+       carries model ids: don't open it before judging).
+       --worktree-from REPO gives each call its own detached worktree
+       OUTDIR/wt-<label> (from REPO's HEAD), maps committed -f files inside
+       REPO into it (a -f file with uncommitted changes is refused; an
+       untracked one is attached as it is), and writes OUTDIR/<label>.diff
        against that base commit. Exit 0 only if every call completed.
+clean: removes the panel's worktrees (OUTDIR/wt-*) from the repo they came
+       from, then prunes its worktree list.
 """
 import argparse
 import json
 import os
 import random
+import re
+import shutil
 import signal
 import string
 import subprocess
@@ -51,8 +59,23 @@ def kill_group(proc):
         pass
 
 
+def kill_active():
+    with ACTIVE_LOCK:
+        for proc in list(ACTIVE):
+            kill_group(proc)
+
+
 def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600, title=None):
-    cwd = str(Path(cwd).resolve()) if cwd else tempfile.mkdtemp(prefix="oc-empty-")
+    if cwd:
+        return _run_one(agent, model, prompt, files, str(Path(cwd).resolve()), session, timeout, title)
+    empty = tempfile.mkdtemp(prefix="oc-empty-")
+    try:
+        return _run_one(agent, model, prompt, files, empty, session, timeout, title)
+    finally:
+        shutil.rmtree(empty, ignore_errors=True)
+
+
+def _run_one(agent, model, prompt, files, cwd, session, timeout, title):
     # opencode v2 dropped --dir, and its shared background service ignores the client's folder (an agent
     # given -d listed the service's folder instead). --standalone runs a private server in cwd= (below), so -d
     # and builder worktrees are honoured. --archived keeps scripted sessions out of session lists.
@@ -87,6 +110,8 @@ def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600,
     try:
         out, err = proc.communicate(timeout=timeout)
         code = proc.returncode
+        if code < 0:  # killed by a signal: report it as a shell would
+            code = 128 - code
     except subprocess.TimeoutExpired:
         kill_group(proc)
         try:
@@ -94,6 +119,9 @@ def run_one(agent, model, prompt, files=(), cwd=None, session=None, timeout=600,
         except subprocess.TimeoutExpired:
             out, err = "", "pipes still held open after kill; output lost"
         code = 124
+    except BaseException:  # interrupted (oc ask runs this on the main thread)
+        kill_group(proc)
+        raise
     finally:
         with ACTIVE_LOCK:
             ACTIVE.discard(proc)
@@ -181,11 +209,32 @@ def incomplete_banner(r):
             f"Any text below is partial; don't treat it as the answer.")
 
 
+# Fields that tell blind panel members apart (some providers always report $0),
+# kept in key.json instead of the status lines and summary.json.
+BLIND_FIELDS = ("model", "secs", "tokens", "cost")
+
+
 def status_line(label, r, blind=False):
-    model = "(blind)" if blind else r['model']
-    return (f"[oc] {label} {r['agent']} {model} {r['session']} {r['secs']}s "
-            f"{r['tokens']} tok ${r['cost']:.4f} exit={r['exit']}"
+    if blind:
+        middle = f"(blind) {r['session']}"
+    else:
+        middle = f"{r['model']} {r['session']} {r['secs']}s {r['tokens']} tok ${r['cost']:.4f}"
+    return (f"[oc] {label} {r['agent']} {middle} exit={r['exit']}"
             f"{'' if r['complete'] else ' INCOMPLETE'}")
+
+
+def redactor(models):
+    """Replaces every model id, its provider and model halves, and any providerID
+    or modelID value with [redacted]."""
+    ids = set()
+    for m in models:
+        ids.add(m)
+        ids.update(m.split("/", 1))
+    ids = sorted((i for i in ids if i), key=len, reverse=True)
+    pat = re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, ids)) + r")(?![\w-])", re.I)
+    # Error events name the model in fields too, e.g. "providerID": "azure".
+    field = re.compile(r'("(?:provider|model)_?id"\s*:\s*)"[^"]*"', re.I)
+    return lambda s: pat.sub("[redacted]", field.sub(r'\1"[redacted]"', s))
 
 
 def print_problems(r, stream):
@@ -199,7 +248,28 @@ def read_prompt(p):
     return sys.stdin.read() if p == "-" else p
 
 
+def check_files(files):
+    for f in files:
+        if not Path(f).is_file():
+            sys.exit(f"[oc] -f {f}: not a file (relative paths resolve against {os.getcwd()})")
+
+
+def blind_leaks(d):
+    """Panel files in d that name the models: a judge given d isn't blind."""
+    if not d or not Path(d).is_dir():
+        return []
+    root = Path(d)
+    found = [n for n in ("key.json", "summary.json") if (root / n).exists()]
+    return found + sorted(p.name for p in root.glob("*.events.jsonl"))
+
+
 def cmd_ask(a):
+    check_files(a.file)
+    leaks = blind_leaks(a.dir)
+    if leaks:
+        print(f"[oc] WARNING {a.dir} holds {', '.join(leaks[:4])}{' ...' if len(leaks) > 4 else ''}, "
+              "which name the panel's models. To judge blind, copy only the answers and "
+              "the artefact into a fresh folder.", file=sys.stderr)
     before = snapshot(a.dir)
     r = run_one(a.agent, a.model, read_prompt(a.prompt), a.file, a.dir, a.session, a.timeout)
     changed = changed_files(before, snapshot(a.dir))
@@ -238,6 +308,7 @@ def cmd_panel(a):
     labels = make_labels(models, a.blind)
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    check_files(a.file)
     prompt = read_prompt(a.prompt)
     files = [Path(f).resolve() for f in a.file]
 
@@ -251,7 +322,23 @@ def cmd_panel(a):
         head = git("-C", a.worktree_from, "rev-parse", "HEAD")
         if top.returncode or head.returncode:
             sys.exit(f"[oc] not a git repo with a commit: {a.worktree_from}")
-        repo, base = Path(top.stdout.strip()), head.stdout.strip()
+        repo, base = Path(top.stdout.strip()).resolve(), head.stdout.strip()
+        # A worktree holds HEAD's copy of each file. A -f file with uncommitted
+        # changes would reach the builders as the old version, so refuse it; an
+        # untracked or ignored one isn't in the worktree, so attach it as it is.
+        in_wt = set()
+        for f in files:
+            if not f.is_relative_to(repo):
+                continue
+            st = git("-C", str(repo), "status", "--porcelain", "--ignored", "--", str(f)).stdout
+            if st.startswith(("??", "!!")):
+                print(f"[oc] -f {f.relative_to(repo)} isn't committed, so builders get it as an "
+                      "attachment only; it isn't in their worktrees")
+            elif st.strip():
+                sys.exit(f"[oc] -f {f.relative_to(repo)} has uncommitted changes, and the worktrees "
+                         "start from HEAD. Commit or stash it, or attach a copy from outside the repo.")
+            else:
+                in_wt.add(f)
         created = []
         for l in labels:
             wt = out / f"wt-{l}"
@@ -267,8 +354,7 @@ def cmd_panel(a):
                 sys.exit(f"[oc] worktree add failed for {l}: {r.stderr.strip()}")
             created.append(wt)
             dirs[l] = str(wt)
-            label_files[l] = [wt / f.relative_to(repo) if f.is_relative_to(repo) else f
-                              for f in files]
+            label_files[l] = [wt / f.relative_to(repo) if f in in_wt else f for f in files]
 
     def job(pair):
         label, model = pair
@@ -282,9 +368,23 @@ def cmd_panel(a):
                            "tool_errors": [f"oc internal error: {e!r}"]}
 
     before = None if a.worktree_from else snapshot(a.dir)
-    with ThreadPoolExecutor(max_workers=len(models)) as pool:
+    # Not `with`: its exit joins the workers, which wait on opencode for up to -t
+    # seconds, so an interrupt would only take effect once every member finished.
+    pool = ThreadPoolExecutor(max_workers=len(models))
+    try:
         results = dict(pool.map(job, zip(labels, models)))
+    except BaseException:
+        kill_active()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
     changed = [] if a.worktree_from else changed_files(before, snapshot(a.dir))
+
+    if a.blind:  # provider errors and stderr name the model
+        hide = redactor(models)
+        for r in results.values():
+            r["tool_errors"] = [hide(e) for e in r["tool_errors"]]
+            r["stderr"] = hide(r["stderr"])
 
     summary = []
     for label in labels:
@@ -295,9 +395,10 @@ def cmd_panel(a):
         row = {k: v for k, v in r.items() if k not in ("text", "raw")}
         row.update(label=label, file=f"{label}.md")
         if a.blind:
-            row.pop("model", None)
+            for k in BLIND_FIELDS:
+                row.pop(k, None)
         if a.worktree_from:
-            git("-C", dirs[label], "add", "-A", "--", ".", *(f":(exclude)**/{p}" for p in
+            git("-C", dirs[label], "add", "-A", "--", ".", *(f":(glob,exclude)**/{p}" for p in
                 (".DS_Store", "*.pyc", "__pycache__/**", "node_modules/**", ".venv/**")))
             d = git("-C", dirs[label], "diff", "--cached", "--binary", base)
             (out / f"{label}.diff").write_text(d.stdout)
@@ -316,9 +417,37 @@ def cmd_panel(a):
             row["dir_changed_files"] = changed  # shared -d: can't tell which member did it
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if a.blind:
-        (out / "key.json").write_text(json.dumps(dict(zip(labels, models)), indent=2) + "\n")
+        key = {l: {k: results[l][k] for k in BLIND_FIELDS} for l in labels}
+        (out / "key.json").write_text(json.dumps(key, indent=2) + "\n")
     print(f"[oc] wrote {out}/")
     return 0 if all(results[l]["complete"] and not results[l]["exit"] for l in labels) else 1
+
+
+def cmd_clean(a):
+    """Removes a panel's worktrees from the repo they came from."""
+    out = Path(a.out).resolve()
+    wts = sorted(p for p in out.glob("wt-*") if (p / ".git").is_file())
+    if not wts:
+        print(f"[oc] no panel worktrees in {out}")
+        return 0
+    failed, repos = 0, set()
+    for wt in wts:
+        common = git("-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common.returncode:
+            print(f"[oc] {wt}: not a worktree git knows ({common.stderr.strip()}); left alone")
+            failed = 1
+            continue
+        gitdir = common.stdout.strip()
+        r = git("--git-dir", gitdir, "worktree", "remove", "--force", str(wt))
+        if r.returncode:
+            print(f"[oc] {wt}: {r.stderr.strip()}")
+            failed = 1
+        else:
+            print(f"[oc] removed {wt}")
+        repos.add(gitdir)
+    for gitdir in repos:
+        git("--git-dir", gitdir, "worktree", "prune")
+    return failed
 
 
 def on_term(*_):
@@ -348,14 +477,17 @@ def main():
     panel.add_argument("--worktree-from")
     panel.set_defaults(fn=cmd_panel)
 
+    clean = sub.add_parser("clean", help="remove a panel's worktrees: oc clean OUTDIR")
+    clean.add_argument("out")
+    clean.set_defaults(fn=cmd_clean)
+
     a = p.parse_args()
     signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
     try:
         sys.exit(a.fn(a))
     except KeyboardInterrupt:
-        with ACTIVE_LOCK:
-            for proc in list(ACTIVE):
-                kill_group(proc)
+        kill_active()
         sys.exit(130)
 
 
