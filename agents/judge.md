@@ -18,6 +18,22 @@ permission:
     # Not a sandbox: python3/node can still do anything. Keep all four agent files in step.
     "git push*": deny
     "git remote*": deny
+    # A builder's worktree shares the repo's .git, and readers work in your repo:
+    # no git command that rewrites shared config, refs, hooks or the working tree.
+    "git config*": deny
+    "git branch *": deny
+    "git tag *": deny
+    "git update-ref*": deny
+    "git worktree*": deny
+    "git stash*": deny
+    "git gc*": deny
+    "git reset*": deny
+    "git clean*": deny
+    "git checkout -b*": deny
+    "git checkout -B*": deny
+    "git switch -c*": deny
+    "git switch -C*": deny
+    "*.git/*": deny
     "gh *": deny
     "az *": deny
     "databricks *": deny

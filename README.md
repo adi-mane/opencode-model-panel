@@ -60,7 +60,8 @@ call), and add your own private folders to the `bash` deny list.
 
 The agents may run shell commands so they can verify claims. A deny list
 blocks the obvious accidents (`git push`, `gh`, `ssh`, `curl`, `sudo`, cloud
-CLIs, anything naming `.ssh/` or `auth.json`), and web fetch is off. It's a
+CLIs, anything naming `.ssh/` or `auth.json`, git commands that rewrite the
+repo's shared config, refs or hooks), and web fetch is off. It's a
 guard against accidents, not a sandbox: `python3` can still do anything you
 can. Don't point an agent at a folder holding credentials.
 

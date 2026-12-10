@@ -189,16 +189,23 @@ The agent files hold the rules; this is what they add up to.
 - **All four agents may run shell commands**, apart from a guard list against
   accidents that reach past the laptop or touch credentials: `git push`,
   `gh`, `az`, `databricks`, `sqlcmd`, `ssh`/`scp`/`rsync`, `curl`/`wget`/
-  `http`, `sudo`, `brew`, launchd/cron, `opencode`/`claude`, publishing, and
+  `http`, `sudo`, `brew`, launchd/cron, `opencode`/`claude`, publishing,
   any command naming `auth.json`, `.ssh/`, `.azure/` or `.databrickscfg`
-  (add your own private folders). The guard list is not a sandbox: `python3` or
+  (add your own private folders), git commands that rewrite shared state
+  (`git config`, `branch`/`tag` with arguments, `update-ref`, `worktree`,
+  `stash`, `gc`, `reset`, `clean`, creating branches), and any command naming
+  a `.git/` path. The guard list is not a sandbox: `python3` or
   `node` can still do anything the user can. It's duplicated in the four agent
   files; change them together.
 - **Readers** (digger, reviewer, judge) run tests and scripts to verify claims,
   which turns "suspected" into "verified". Their edit tool is denied and their
   prompt forbids changing project files; `oc`'s change warning catches slips.
 - **Builders** edit freely inside their worktree; their file tools can't
-  leave it.
+  leave it. A worktree shares the main repo's `.git` (config, hooks, refs,
+  stash), so the git rules above matter most for them. They match the
+  command's start only (`git -C <dir> config` gets through), and `python3`
+  can still write to `.git`: if that matters, point builders at a
+  `git clone --shared` copy instead of using `--worktree-from`.
 - **Web fetch is off for everyone**: untrusted web pages plus an open shell is
   the classic prompt-injection route.
 - **No `ask` rules**: in a non-interactive run an `ask` ends the run with no
